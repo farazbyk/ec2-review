@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Read-only EC2 usage review. Needs only Python 3.9+ and the AWS CLI.
+
+  python3 ec2_review.py --profile NAME [--region eu-west-1 us-east-1 | --region all] [--days 30]
+"""
+import argparse, csv, datetime as dt, json, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+ap = argparse.ArgumentParser(description="Read-only EC2 usage review")
+ap.add_argument("--profile", required=True, help="AWS CLI profile (one per account)")
+ap.add_argument("--region", nargs="+", default=["all"], help="one or more regions, or 'all' (default)")
+ap.add_argument("--days", type=int, default=30, help="days of history, 1-60 (default 30)")
+ap.add_argument("--out", help="CSV file name")
+A = ap.parse_args()
+if not 1 <= A.days <= 60:
+    ap.error("--days must be between 1 and 60")
+
+NOW = dt.datetime.now(dt.timezone.utc)
+START = (NOW - dt.timedelta(days=A.days)).strftime("%Y-%m-%dT%H:00:00Z")
+END = NOW.strftime("%Y-%m-%dT%H:00:00Z")
+warnings = []
+
+
+def aws(region, *args):
+    """Run an AWS CLI read call. Returns None on failure and records a warning."""
+    p = subprocess.run(["aws", *args, "--profile", A.profile, "--region", region, "--output", "json"],
+                       capture_output=True, text=True)
+    if p.returncode:
+        warnings.append(f"{region} {args[0]} {args[1]}: {p.stderr.strip()[:200]}")
+        return None
+    return json.loads(p.stdout or "{}")
+
+
+def stat(region, ns, metric, dims, period, *stats):
+    r = aws(region, "cloudwatch", "get-metric-statistics", "--namespace", ns, "--metric-name", metric,
+            "--dimensions", *[f"Name={k},Value={v}" for k, v in dims.items()],
+            "--start-time", START, "--end-time", END, "--period", str(period), "--statistics", *stats)
+    return None if r is None else r["Datapoints"]
+
+
+def total(points):
+    return None if points is None else sum(p["Sum"] for p in points)
+
+
+def tag(i, key):
+    return next((t["Value"] for t in i.get("Tags", []) if t["Key"] == key), "")
+
+
+def web_traffic(region, instances):
+    """Requests and successful (2XX+3XX) requests per instance, through application load balancers.
+    Returns None if any lookup failed, so missing data is never shown as zero."""
+    by_ip = {i["PrivateIpAddress"]: i["InstanceId"] for i in instances if i.get("PrivateIpAddress")}
+    ids = {i["InstanceId"] for i in instances}
+    groups = aws(region, "elbv2", "describe-target-groups")
+    if groups is None:
+        return None
+
+    def one(g):
+        health = aws(region, "elbv2", "describe-target-health", "--target-group-arn", g["TargetGroupArn"])
+        if health is None:
+            return None
+        targets = {t["Target"]["Id"] for t in health["TargetHealthDescriptions"]}
+        targets = {by_ip.get(t, t) for t in targets} & ids
+        req = ok = 0
+        for lb in g["LoadBalancerArns"] if targets else []:
+            if "loadbalancer/app/" not in lb:
+                continue
+            d = {"LoadBalancer": lb.split("loadbalancer/")[1], "TargetGroup": g["TargetGroupArn"].split(":")[-1]}
+            vals = [total(stat(region, "AWS/ApplicationELB", m, d, 86400, "Sum"))
+                    for m in ("RequestCount", "HTTPCode_Target_2XX_Count", "HTTPCode_Target_3XX_Count")]
+            if None in vals:
+                return None
+            req += vals[0]
+            ok += vals[1] + vals[2]
+        return targets, req, ok
+
+    out = {}
+    with ThreadPoolExecutor(6) as ex:
+        results = list(ex.map(one, groups["TargetGroups"]))
+    if None in results:
+        return None
+    for targets, req, ok in results:
+        for t in targets:
+            a, b = out.get(t, (0, 0))
+            out[t] = (a + req, b + ok)
+    return out
+
+
+def memory(region):
+    """Peak memory % per instance, where the CloudWatch agent reports it."""
+    out = {}
+    for metric in ("mem_used_percent", "Memory % Committed Bytes In Use"):
+        r = aws(region, "cloudwatch", "list-metrics", "--namespace", "CWAgent", "--metric-name", metric)
+        for m in (r or {}).get("Metrics", []):
+            d = {x["Name"]: x["Value"] for x in m["Dimensions"]}
+            pts = stat(region, "CWAgent", metric, d, 3600, "Maximum") if "InstanceId" in d else None
+            if pts:
+                out[d["InstanceId"]] = max(out.get(d["InstanceId"], 0), max(p["Maximum"] for p in pts))
+    return out
+
+
+prices = {}
+
+
+def price(region, itype, platform):
+    os_name = {"Linux/UNIX": "Linux", "Windows": "Windows"}.get(platform)
+    if not os_name:
+        return None
+    key = (region, itype, os_name)
+    if key not in prices:
+        f = dict(instanceType=itype, regionCode=region, operatingSystem=os_name, tenancy="Shared",
+                 preInstalledSw="NA", capacitystatus="Used", licenseModel="No License required")
+        r = aws("us-east-1", "pricing", "get-products", "--service-code", "AmazonEC2", "--filters",
+                *[f"Type=TERM_MATCH,Field={k},Value={v}" for k, v in f.items()])
+        prices[key] = None
+        for p in (r or {}).get("PriceList", []):
+            term = next(iter(json.loads(p)["terms"]["OnDemand"].values()))
+            prices[key] = float(next(iter(term["priceDimensions"].values()))["pricePerUnit"]["USD"]) * 730
+    return prices[key]
+
+
+def hint(r):
+    if r["state"] != "running":
+        return "STOPPED"
+    if r["cpu_avg"] is None or r["net_mb_day"] is None:
+        return "NO DATA"
+    if r["days_data"] < min(14, A.days * 0.9):
+        return "TOO NEW"
+    quiet = r["cpu_avg"] < 5 and r["net_mb_day"] < 500
+    if quiet and r["web_ok"] is not None and r["web_ok"] < 1000:
+        return "CHECK: MAYBE UNUSED"
+    if r["cpu_avg"] < 5 and r["cpu_p95"] < 10:
+        return "CHECK: MAYBE OVERSIZED"
+    return "IN USE"
+
+
+def review(region):
+    data = aws(region, "ec2", "describe-instances")
+    if data is None:
+        return []
+    inst = [i for r in data["Reservations"] for i in r["Instances"] if i["State"]["Name"] != "terminated"]
+    if not inst:
+        return []
+    print(f"  {region}: {len(inst)} instances, collecting metrics...", file=sys.stderr)
+    web, mem = web_traffic(region, inst), memory(region)
+
+    def one(i):
+        iid, d = i["InstanceId"], {"InstanceId": i["InstanceId"]}
+        cpu = stat(region, "AWS/EC2", "CPUUtilization", d, 3600, "Average", "Maximum")
+        nin, nout = (total(stat(region, "AWS/EC2", m, d, 86400, "Sum")) for m in ("NetworkIn", "NetworkOut"))
+        avg = sorted(p["Average"] for p in cpu or [])
+        n = len(avg)
+        req, ok = (None, None) if web is None else web.get(iid, (0, 0))
+        cost = price(region, i["InstanceType"], i.get("PlatformDetails", ""))
+        r = dict(region=region, name=tag(i, "Name"), instance_id=iid, type=i["InstanceType"],
+                 state=i["State"]["Name"], days_data=round(n / 24, 1),
+                 cpu_avg=round(sum(avg) / n, 1) if n else None,
+                 cpu_p95=round(avg[min(n - 1, int(n * .95))], 1) if n else None,
+                 cpu_max=round(max(p["Maximum"] for p in cpu), 1) if n else None,
+                 mem_max=round(mem[iid], 1) if iid in mem else None,
+                 net_mb_day=round((nin + nout) / 1e6 / (n / 24), 1) if n and None not in (nin, nout) else None,
+                 web_requests=None if req is None else int(req), web_ok=None if ok is None else int(ok),
+                 usd_month=round(cost, 2) if cost is not None else None,
+                 autoscaling_group=tag(i, "aws:autoscaling:groupName"))
+        r["hint"] = hint(r)
+        return r
+
+    with ThreadPoolExecutor(6) as ex:
+        return list(ex.map(one, inst))
+
+
+who = aws("us-east-1", "sts", "get-caller-identity")
+if who is None:
+    sys.exit(f"Cannot sign in with profile '{A.profile}':\n{warnings[-1]}")
+print(f"Account {who['Account']} ({A.profile}), last {A.days} days", file=sys.stderr)
+regions = A.region
+if "all" in regions:
+    r = aws("us-east-1", "ec2", "describe-regions")
+    if r is None:
+        sys.exit(warnings[-1])
+    regions = sorted(x["RegionName"] for x in r["Regions"])
+rows = [row for reg in regions for row in review(reg)]
+order = ["CHECK: MAYBE UNUSED", "CHECK: MAYBE OVERSIZED", "STOPPED", "TOO NEW", "NO DATA", "IN USE"]
+rows.sort(key=lambda r: (order.index(r["hint"]), -(r["usd_month"] or 0)))
+
+if rows:
+    cols = ["hint", "name", "type", "region", "cpu_avg", "cpu_max", "mem_max", "net_mb_day", "web_requests", "web_ok", "usd_month"]
+    text = lambda v: "n/a" if v is None else str(v)
+    w = {c: max(len(c), *(len(text(r[c])) for r in rows)) for c in cols}
+    print("  ".join(c.ljust(w[c]) for c in cols))
+    for r in rows:
+        print("  ".join(text(r[c]).ljust(w[c]) for c in cols))
+    out = A.out or f"ec2-review-{A.profile}-{NOW:%Y-%m-%d}.csv"
+    with open(out, "w", newline="") as f:
+        wr = csv.DictWriter(f, fieldnames=["hint"] + [k for k in rows[0] if k != "hint"])
+        wr.writeheader()
+        wr.writerows(rows)
+    print(f"\nSaved {len(rows)} instances to {out}", file=sys.stderr)
+else:
+    print("No instances found.", file=sys.stderr)
+if warnings:
+    print(f"\nWARNING: {len(warnings)} lookups failed, so results are incomplete:", file=sys.stderr)
+    for x in sorted(set(warnings))[:20]:
+        print("  -", x, file=sys.stderr)
+    sys.exit(2)
