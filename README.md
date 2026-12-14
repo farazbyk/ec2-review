@@ -36,7 +36,7 @@ cd ~/Documents/ec2-review
 Several accounts, one after another:
 
 ```bash
-for p in allup pret kout; do python3 ec2_review.py --profile $p; done
+for p in tom jerry ; do python3 ec2_review.py --profile $p; done
 ```
 
 Each run prints a table and saves `ec2-review-PROFILE-DATE.csv` in the current folder. Running it again on the same day replaces that file; use `--out NAME.csv` to keep both.
